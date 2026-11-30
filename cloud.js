@@ -39,25 +39,80 @@ const Cloud = (() => {
     const bytes = new TextEncoder().encode(JSON.stringify(value,null,2));
     return check(await fetch(url,{method:"PUT",headers:{"Content-Range":"bytes 0-" + (bytes.length-1) + "/" + bytes.length},body:bytes})).json();
   }
-  async function list() {
+  const calendarName = owner => "dayplanning-termine-" + owner + ".json";
+
+  async function readFolder() {
     let next = base() + "/children";
-    const entries = [], bindings = {}, fresh = new Map();
+    const calendars = new Map(), legacy = [], bindings = {}, fresh = new Map();
     while (next) {
       const page = await graph(next);
       for (const item of page.value) {
         const profile = /^dayplanning-profil-(Torsten|Marlene)\.json$/.exec(item.name);
-        if (!item.file || (!profile && !/^dayplanning-eintrag-[0-9a-f-]{36}\.json$/.test(item.name))) continue;
+        const owner = people.find(name => calendarName(name) === item.name);
+        const old = /^dayplanning-eintrag-([0-9a-f-]{36})\.json$/.exec(item.name);
+        if (!item.file || (!profile && !owner && !old)) continue;
         const previous = cache.get(item.id);
         const data = previous && previous.etag === item.eTag ? previous.data : await jsonFile(item);
         fresh.set(item.id,{data,etag:item.eTag});
         if (profile) bindings[profile[1]] = data.user;
-        else if (people.includes(data.person) && Number.isInteger(data.category) && data.category >= 0 && data.category < 3 && typeof data.date === "string" && /^\d\d:\d\d$/.test(data.from) && /^\d\d:\d\d$/.test(data.until)) entries.push({...data,file:item.id,etag:item.eTag});
+        else if (owner) {
+          if (data.person !== owner || !Array.isArray(data.entries) ||
+              data.entries.some(entry => !entry.id || entry.person !== owner || entry.user !== data.user) ||
+              new Set(data.entries.map(entry => entry.id)).size !== data.entries.length)
+            throw Error("Ungültige Termindatei für " + owner);
+          calendars.set(owner,{item,data});
+        } else if (data.id === old[1] && people.includes(data.person) && data.user)
+          legacy.push({item,data});
       }
       next = page["@odata.nextLink"];
     }
     profiles = bindings;
     cache = fresh;
-    return entries.filter(entry=>profiles[entry.person] === entry.user);
+    return {calendars,legacy};
+  }
+
+  async function saveCalendar(calendar, data) {
+    if (!calendar) return newFile(calendarName(data.person),data);
+    const session = await graph(drivePath(calendar.item.id) + "/createUploadSession",{
+      method:"POST", headers:{"If-Match":calendar.item.eTag,"Content-Type":"application/json"},body:"{}"
+    });
+    return sendBytes(session.uploadUrl,data);
+  }
+
+  async function migrate(owner, state) {
+    const calendar = state.calendars.get(owner);
+    if (profiles[owner] !== user.id || (calendar && calendar.data.user !== user.id))
+      throw Error("Kontozuordnung prüfen.");
+    const entries = new Map((calendar?.data.entries || []).map(entry => [entry.id,entry]));
+    const old = state.legacy.filter(({data}) => data.person === owner && data.user === user.id);
+    let changed = !calendar;
+    for (const {data} of old) {
+      const existing = entries.get(data.id);
+      if (existing && JSON.stringify(existing) !== JSON.stringify(data))
+        throw Error("Ein alter Termin wurde parallel geändert. Beide Fassungen sind erhalten.");
+      if (!existing) { entries.set(data.id,data); changed = true; }
+    }
+    if (changed) await saveCalendar(calendar,{person:owner,user:user.id,entries:[...entries.values()]});
+    // Only remove the exact legacy version already committed to the calendar.
+    for (const {item} of old)
+      await graph(drivePath(item.id),{method:"DELETE",headers:{"If-Match":item.eTag}});
+  }
+
+  async function list() {
+    let state = await readFolder();
+    const owner = person();
+    if (owner && (!state.calendars.has(owner) ||
+        state.legacy.some(({data}) => data.person === owner && data.user === user.id))) {
+      await exclusive("dayplanning-kalendersperre-" + owner,async()=>migrate(owner,await readFolder()));
+      state = await readFolder();
+    }
+    const entries = new Map();
+    for (const {data} of state.legacy)
+      if (profiles[data.person] === data.user) entries.set(data.person + data.id,data);
+    for (const [name,{data}] of state.calendars)
+      if (profiles[name] === data.user)
+        for (const entry of data.entries) entries.set(name + entry.id,entry);
+    return [...entries.values()];
   }
   // A short exclusive OneDrive folder also serializes edits begun at the same instant.
   async function exclusive(name, fn) {
@@ -76,15 +131,24 @@ const Cloud = (() => {
   }
   async function change(data,original,remove=false) {
     if (!person() || person() !== data.person || (original && (original.user !== user.id || original.person !== person()))) throw Error("Nur eigene Einträge können geändert werden.");
-    const value = {...data,user:user.id};
-    if (!original) return newFile("dayplanning-eintrag-" + value.id + ".json",value);
-    if (!original.etag) throw Error("Dateiversion fehlt. Bitte neu laden.");
-    return exclusive("dayplanning-sperre-" + original.id,async()=>{
-      const path = drivePath(original.file);
-      const headers = {"If-Match":original.etag};
-      if (remove) return graph(path,{method:"DELETE",headers});
-      const session = await graph(path+"/createUploadSession",{method:"POST",headers:{...headers,"Content-Type":"application/json"},body:"{}"});
-      return sendBytes(session.uploadUrl,value);
+    const owner = data.person;
+    return exclusive("dayplanning-kalendersperre-" + owner,async()=>{
+      let state = await readFolder();
+      if (!state.calendars.has(owner) || state.legacy.some(({data}) => data.person === owner && data.user === user.id)) {
+        await migrate(owner,state);
+        state = await readFolder();
+      }
+      const calendar = state.calendars.get(owner);
+      if (person() !== owner || calendar?.data.user !== user.id) throw Error("Kontozuordnung prüfen.");
+      const entries = [...calendar.data.entries];
+      const index = entries.findIndex(entry => entry.id === data.id);
+      if (original ? JSON.stringify(entries[index]) !== JSON.stringify(original) : index !== -1)
+        throw fail("Dieser Termin wurde inzwischen geändert. Bitte erneut öffnen.",412);
+      const value = {...data,user:user.id};
+      if (remove) entries.splice(index,1);
+      else if (original) entries[index] = value;
+      else entries.push(value);
+      await saveCalendar(calendar,{...calendar.data,entries});
     });
   }
   async function init() {
