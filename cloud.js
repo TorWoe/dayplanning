@@ -4,7 +4,7 @@ const Cloud = (() => {
   const redirectUri = "https://torwoe.github.io/dayplanning/";
   const scopes = ["User.Read", "Files.ReadWrite"];
   const people = ["Torsten", "Marlene"];
-  const auth = new msal.PublicClientApplication({auth:{clientId:"e3fb63c8-7a06-413a-8d02-82f467b27abc",authority:"https://login.microsoftonline.com/consumers",redirectUri},cache:{cacheLocation:"sessionStorage"}});
+  const auth = new msal.PublicClientApplication({auth:{clientId:"e3fb63c8-7a06-413a-8d02-82f467b27abc",authority:"https://login.microsoftonline.com/consumers",redirectUri},cache:{cacheLocation:"localStorage"}});
   let account, user, folder, profiles = {}, cache = new Map();
   function fail(message, status) { return Object.assign(new Error(message), {status}); }
   function check(response) {
@@ -64,7 +64,7 @@ const Cloud = (() => {
     const lock = await graph(base()+"/children",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name,folder:{},"@microsoft.graph.conflictBehavior":"fail"})});
     try {return await fn();} finally {await graph(drivePath(lock.id),{method:"DELETE"});}
   }
-  const person = () => people.find(p => profiles[p] === user?.id);
+  const person = () => user?.id ? people.find(p => profiles[p] === user.id) : undefined;
   async function bind(p) {
     if (!people.includes(p)) throw Error("Unbekanntes Profil.");
     await exclusive("dayplanning-profilsperre",async()=>{
@@ -89,7 +89,7 @@ const Cloud = (() => {
   }
   async function init() {
     const result = await auth.handleRedirectPromise();
-    account = result?.account || auth.getActiveAccount() || auth.getAllAccounts()[0];
+    account = result?.account || auth.getActiveAccount();
     if (!account) return;
     auth.setActiveAccount(account);
     user = await graph("/me?$select=id,displayName");
