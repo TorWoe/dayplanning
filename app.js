@@ -80,7 +80,7 @@ function lane(p){
     });show.title="Alle Einträge von "+p+" anzeigen";show.setAttribute("aria-label",show.title);count.append(show);
   }
   for(const {item,column,columns} of layout(items)){
-    const b=button("",()=>openEntry(p,item.category,item));b.className="event cat"+item.category;
+    const b=button("",()=>openEntry(p,item.category,item));b.className="event cat"+item.category;b.dataset.entryId=item.id;
     const start=minutes(item.from);Object.assign(b.style,{top:start/14.4+"%",height:(end(item)-start)/14.4+"%",left:(100*column/columns)+"%",width:(100/columns)+"%"});
     const interval=item.from+"–"+item.until;
     b.title=[categories[item.category],p,interval,...(item.tags||[]),item.note].filter(Boolean).join(" · ");
@@ -95,7 +95,7 @@ function render(){
   const d=localDate(day);$("date").value=day;$("title").textContent=d.toLocaleDateString("de-DE",{weekday:"long",day:"numeric",month:"long",year:"numeric"});
   const monday=shift(day,-((d.getDay()+6)%7));$("week").replaceChildren();
   for(let i=0;i<7;i++){const key=shift(monday,i),wd=localDate(key);const b=button("",()=>setDay(key));b.append(el("small",wd.toLocaleDateString("de-DE",{weekday:"short"})),el("b",pad(wd.getDate())));b.setAttribute("aria-label",wd.toLocaleDateString("de-DE",{dateStyle:"full"}));if(key===day)b.setAttribute("aria-current","date");$("week").append(b);}
-  for(const p of Cloud.people){palette(p);lane(p);}renderNow();
+  for(const p of Cloud.people){palette(p);lane(p);}renderNow();if($("journal").open)renderJournal();
 }
 function setDay(key){if(key){day=key;render();}}
 $("prev").onclick=()=>setDay(shift(day,-1));$("next").onclick=()=>setDay(shift(day,1));$("today").onclick=()=>setDay(dateKey(new Date()));$("date").onchange=e=>setDay(e.target.value);
@@ -109,7 +109,7 @@ function openEntry(person,category,item){
   for(const [id,value] of Object.entries({entryDate:draft.date,from:draft.from,until:draft.until,tags:(draft.tags||[]).join(", "),note:draft.note||""})){
     $(id).value=value;$(id).readOnly=readonly;
   }
-  $("save").hidden=readonly;$("remove").hidden=readonly || !item;$("entryError").textContent="";$("editor").showModal();
+  $("ical").hidden=!item;$("save").hidden=readonly;$("remove").hidden=readonly || !item;$("entryError").textContent="";$("editor").showModal();
 }
 async function writeEntry(remove){
   if(saving)return;
@@ -125,3 +125,114 @@ $("editor").oncancel=e=>{if(saving)e.preventDefault();};$("cancel").onclick=()=>
 $("closeAgenda").onclick=()=>$("agenda").close();
 render();$("scroll").scrollTop=7*72;setInterval(renderNow,30000);
 (async()=>{try{await Cloud.init();if(Cloud.folder)await refresh();if(Cloud.user&&!Cloud.person())connect();}catch(e){$("status").textContent=message(e);$("connectionError").textContent=message(e);}finally{accountUI();}})();
+
+let journalDate = new Date();
+journalDate.setDate(1);
+const monthFormat = new Intl.DateTimeFormat("de-DE", {month:"long"});
+for (let month = 0; month < 12; month++) {
+  $("journalMonth").add(new Option(monthFormat.format(new Date(2020,month,1)), String(month)));
+}
+const filters = categories.map((name,index) => {
+  const label = el("label", undefined, "cat"+index);
+  const input = el("input");
+  input.type = "checkbox";
+  input.checked = true;
+  input.onchange = renderJournal;
+  label.append(input, document.createTextNode(name));
+  $("journalFilters").append(label);
+  return input;
+});
+function jumpToEntry(item) {
+  $("journal").close();
+  setDay(item.date);
+  const target = Array.from($("lane"+item.person[0]).children).find(node => node.dataset.entryId === item.id);
+  if (target) {
+    target.scrollIntoView({block:"center",inline:"nearest"});
+    target.focus({preventScroll:true});
+  }
+}
+function renderJournal() {
+  const year = journalDate.getFullYear();
+  const years = new Set([year,...entries.map(item => Number(item.date.slice(0,4)))]);
+  for(let offset=-10; offset<=10; offset++) years.add(year+offset);
+  $("journalYear").replaceChildren(...Array.from(years).sort((a,b)=>a-b).map(y=>new Option(String(y),String(y))));
+  $("journalYear").value = year;
+  $("journalMonth").value = journalDate.getMonth();
+  const selected = filters.filter(input=>input.checked).length;
+  filters.forEach(input=>{input.disabled = selected === 1 && input.checked;});
+  const prefix = dateKey(journalDate).slice(0,7);
+  const items = entries.filter(item=>item.date.slice(0,7)===prefix && filters[item.category].checked)
+    .sort((a,b)=>a.date.localeCompare(b.date)||a.from.localeCompare(b.from)||a.person.localeCompare(b.person));
+  const rows = $("journalRows");
+  rows.replaceChildren();
+  if (!items.length) rows.append(el("p",connected ? "Für diese Auswahl sind keine Termine geplant." : "Bitte mit OneDrive verbinden, um die Termine zu laden."));
+  let previousDate;
+  for (const item of items) {
+    if (item.date !== previousDate) {
+      rows.append(el("h3",localDate(item.date).toLocaleDateString("de-DE",{weekday:"long",day:"numeric",month:"long"})));
+      previousDate = item.date;
+    }
+    const duration = end(item)-minutes(item.from);
+    const row = button("",()=>jumpToEntry(item));
+    row.className = "journalRow cat"+item.category;
+    row.title = "Im Tagesplan anzeigen";
+    row.append(el("strong",item.from+"–"+item.until),el("small",duration+" Min."),el("span",item.person),el("b",categories[item.category]));
+    rows.append(row);
+  }
+}
+$("openJournal").onclick = ()=>{renderJournal();$("journal").showModal();};
+$("closeJournal").onclick = ()=>$("journal").close();
+function moveMonth(offset) {
+  journalDate.setMonth(journalDate.getMonth()+offset);
+  renderJournal();
+}
+$("previousMonth").onclick = ()=>moveMonth(-1);
+$("nextMonth").onclick = ()=>moveMonth(1);
+$("journalMonth").onchange = e=>{journalDate.setMonth(Number(e.target.value));renderJournal();};
+$("journalYear").onchange = e=>{journalDate.setFullYear(Number(e.target.value));renderJournal();};
+
+function calendarText(value) {
+  return String(value).replace(/\\/g,"\\\\").replace(/\r\n|\r|\n/g,"\\n").replace(/[,;]/g,char=>"\\"+char);
+}
+
+// iCalendar counts UTF-8 bytes, including the space on continuation lines.
+function foldCalendarLine(line) {
+  const encoder = new TextEncoder();
+  let folded = "", length = 0;
+  for (const char of line) {
+    const bytes = encoder.encode(char).length;
+    if (length + bytes > 75) {
+      folded += "\r\n ";
+      length = 1;
+    }
+    folded += char;
+    length += bytes;
+  }
+  return folded;
+}
+function calendarFile(item) {
+  const stamp = new Date().toISOString().replace(/[-:]/g,"").replace(/\.\d{3}Z$/,"Z");
+  const wallTime = (date,time) => date.replace(/-/g,"")+"T"+time.replace(":","")+"00";
+  const endDate = item.until === "00:00" ? shift(item.date,1) : item.date;
+  const lines = ["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//dayplanning//Tagesplan//DE","BEGIN:VEVENT",
+    "UID:"+item.id+"@dayplanning.torwoe.github.io","DTSTAMP:"+stamp,
+    "DTSTART:"+wallTime(item.date,item.from),"DTEND:"+wallTime(endDate,item.until),
+    "SUMMARY:"+calendarText(categories[item.category]+" – "+item.person)];
+  if (item.note) lines.push("DESCRIPTION:"+calendarText(item.note));
+  if (item.tags?.length) lines.push("CATEGORIES:"+item.tags.map(calendarText).join(","));
+  return [...lines,"END:VEVENT","END:VCALENDAR"].map(foldCalendarLine).join("\r\n")+"\r\n";
+}
+$("ical").onclick = () => {
+  if (!original) return;
+  const blob = new Blob([calendarFile(original)],{type:"text/calendar;charset=utf-8"});
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = original.date+"_"+original.from.replace(":","-")+"_"+original.person+"_"+categories[original.category]+".ics";
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+};
+
+$("showGraphic").onclick = () => $("planGraphic").showModal();
+$("planGraphic").onclick = () => $("planGraphic").close();
